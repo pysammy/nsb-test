@@ -1,9 +1,9 @@
 """
 @file nsb_unified.py
 @module nsb_unified
-@brief Unified NSB Client with Socket and RabbitMQ Backend Support
+@brief Unified NSB Client with Socket, RabbitMQ, and Kafka Backend Support
 @details This module provides a unified interface for NSB clients that can use
-         either socket-based or RabbitMQ-based communication backends. The backend
+         socket, RabbitMQ, or Kafka communication backends. The backend
          is selected at runtime via a parameter, allowing seamless switching between
          transport mechanisms without code changes.
 """
@@ -14,9 +14,9 @@ import select
 import time
 import asyncio
 import threading
+import uuid
 from enum import Enum, IntEnum
 
-import pika
 import redis
 
 import proto.nsb_pb2 as nsb_pb2
@@ -90,11 +90,15 @@ class MessageEntry:
     @brief Container for received/fetched messages.
     """
 
-    def __init__(self, src_id, dest_id, payload):
+    def __init__(
+        self, src_id, dest_id, payload, partition_key="", message_id=""
+    ):
         self.src_id = src_id
         self.dest_id = dest_id
         self.payload = payload
         self.payload_size = len(payload)
+        self.partition_key = partition_key
+        self.message_id = message_id
 
 
 ### COMMUNICATION INTERFACES ###
@@ -371,6 +375,65 @@ class RabbitMQInterface(Comms):
         return await loop.run_in_executor(None, self._recv_msg, channel, None)
 
 
+class KafkaInterface(Comms):
+    """Adapt the Kafka transport to the unified client's channel interface."""
+
+    def __init__(
+        self,
+        server_address: str,
+        server_port: int,
+        client_id: str,
+        role: str,
+        topic_prefix: str = "nsb",
+    ):
+        # Keep Kafka optional for socket/RabbitMQ users by importing its client
+        # only when this backend is selected.
+        from kafka.nsb_kafka import KafkaInterface as KafkaTransport
+        from kafka.nsb_kafka import KafkaSettings
+
+        self.server_addr = server_address
+        self.server_port = server_port
+        self.client_id = client_id
+        self.role = role
+        self._transport = KafkaTransport(
+            KafkaSettings(
+                bootstrap_servers=f"{server_address}:{server_port}",
+                topic_prefix=topic_prefix,
+            ),
+            client_id,
+            role=role,
+        )
+
+    def _close(self):
+        self._transport.close()
+
+    def _abort(self):
+        self._transport.abort()
+
+    def _send_msg(self, channel: Comms.Channels, message: bytes, dest_id: str = None):
+        if channel == Comms.Channels.CTRL:
+            self._transport.send_ctrl(message)
+            return
+
+        nsb_msg = nsb_pb2.nsbm.FromString(message)
+        target = dest_id or nsb_msg.metadata.dest_id or None
+        partition_key = nsb_msg.metadata.partition_key or nsb_msg.metadata.src_id
+        self._transport.send_data(
+            message,
+            dest_id=target,
+            partition_key=partition_key or None,
+        )
+
+    def _recv_msg(self, channel: Comms.Channels, timeout: int | None = None):
+        if channel == Comms.Channels.CTRL:
+            return self._transport.recv_ctrl(timeout)
+        return self._transport.recv_data(timeout)
+
+    async def _listen_msg(self, channel: Comms.Channels):
+        loop = asyncio.get_event_loop()
+        return await loop.run_in_executor(None, self._recv_msg, channel, None)
+
+
 ### DATABASE CONNECTORS ###
 
 
@@ -400,11 +463,14 @@ class RedisConnector(DBConnector):
     @brief Connector for Redis Database.
     """
 
-    def __init__(self, client_id: str, address: str, port: int):
+    def __init__(
+        self, client_id: str, address: str, port: int, db_num: int = 0
+    ):
         super().__init__(client_id)
         self.address = address
         self.port = port
-        self.r = redis.Redis(host=self.address, port=self.port)
+        self.db_num = db_num
+        self.r = redis.Redis(host=self.address, port=self.port, db=self.db_num)
 
     def is_connected(self):
         """
@@ -423,7 +489,7 @@ class RedisConnector(DBConnector):
         try:
             self.r.set(key, value)
             return key
-        except ConnectionError as e:
+        except redis.ConnectionError as e:
             logging.error("Check that the Redis server is online.")
             raise e
 
@@ -436,7 +502,7 @@ class RedisConnector(DBConnector):
             if isinstance(value, str):
                 value = value.encode("latin1")
             return value
-        except ConnectionError as e:
+        except redis.ConnectionError as e:
             logging.error("Check that the Redis server is online.")
             raise e
 
@@ -446,16 +512,22 @@ class RedisConnector(DBConnector):
         """
         try:
             return self.r.get(key)
-        except ConnectionError as e:
+        except redis.ConnectionError as e:
             logging.error("Check that the Redis server is online.")
             raise e
+
+    def close(self):
+        """Close the Redis connection pool."""
+        self.r.close()
 
     def __del__(self):
         """
         @brief Closes the Redis connection.
         """
-        if self.is_connected():
-            self.r.close()
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 ### NSB CLIENT BASE CLASS ###
@@ -472,14 +544,18 @@ class NSBClient:
         server_port: int,
         backend: str = "socket",
         client_id: str = None,
+        client_role: str = None,
+        topic_prefix: str = "nsb",
     ):
         """
         @brief Base constructor for NSB Clients with backend selection.
 
         @param server_address The address of the NSB daemon/broker.
         @param server_port The port of the NSB daemon/broker.
-        @param backend Communication backend: 'socket' or 'rabbitmq'.
-        @param client_id Client identifier (required for RabbitMQ backend).
+        @param backend Communication backend: 'socket', 'rabbitmq', or 'kafka'.
+        @param client_id Client identifier (required for broker backends).
+        @param client_role Kafka client role: 'app' or 'sim'.
+        @param topic_prefix Kafka topic namespace.
         """
         self.backend = backend.lower()
 
@@ -489,9 +565,21 @@ class NSBClient:
             if not client_id:
                 raise ValueError("RabbitMQ backend requires client_id parameter")
             self.comms = RabbitMQInterface(server_address, server_port, client_id)
+        elif self.backend == "kafka":
+            if not client_id or not client_role:
+                raise ValueError(
+                    "Kafka backend requires client_id and client_role parameters"
+                )
+            self.comms = KafkaInterface(
+                server_address,
+                server_port,
+                client_id,
+                client_role,
+                topic_prefix=topic_prefix,
+            )
         else:
             raise ValueError(
-                f"Unknown backend: {backend}. Must be 'socket' or 'rabbitmq'"
+                f"Unknown backend: {backend}. Must be 'socket', 'rabbitmq', or 'kafka'"
             )
 
         self.og_indicator = None
@@ -550,7 +638,10 @@ class NSBClient:
                     self.logger.info(f"{self.cfg}")
                     if self.cfg.use_db:
                         self.db = RedisConnector(
-                            client_id, self.cfg.db_address, self.cfg.db_port
+                            client_id,
+                            self.cfg.db_address,
+                            self.cfg.db_port,
+                            self.cfg.db_num,
                         )
                         if not self.db.is_connected():
                             logging.error("Ensure that the Redis server is running.")
@@ -566,6 +657,7 @@ class NSBClient:
         nsb_msg.manifest.op = nsb_pb2.nsbm.Manifest.Operation.PING
         nsb_msg.manifest.og = self.og_indicator
         nsb_msg.manifest.code = nsb_pb2.nsbm.Manifest.OpCode.SUCCESS
+        nsb_msg.intro.identifier = self._id
         self.comms._send_msg(Comms.Channels.CTRL, nsb_msg.SerializeToString())
         self.logger.info("PING: Pinged server.")
         response = self.comms._recv_msg(Comms.Channels.CTRL, timeout=timeout)
@@ -589,9 +681,32 @@ class NSBClient:
         nsb_msg.manifest.op = nsb_pb2.nsbm.Manifest.Operation.EXIT
         nsb_msg.manifest.og = self.og_indicator
         nsb_msg.manifest.code = nsb_pb2.nsbm.Manifest.OpCode.SUCCESS
+        nsb_msg.intro.identifier = self._id
         self.comms._send_msg(Comms.Channels.CTRL, nsb_msg.SerializeToString())
         self.logger.info("EXIT: Sent command to server.")
-        del self
+        self.close()
+
+    def close(self):
+        """Flush and close transport resources. Safe to call more than once."""
+        if self.comms is not None:
+            self.comms._close()
+            self.comms = None
+        if self.db is not None:
+            self.db.r.close()
+            self.db = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, traceback):
+        if exc_type is not None and self.backend == "kafka" and self.comms is not None:
+            self.comms._abort()
+            self.comms = None
+            if self.db is not None:
+                self.db.r.close()
+                self.db = None
+        else:
+            self.close()
 
 
 ### NSB APPLICATION CLIENT ###
@@ -608,6 +723,7 @@ class NSBAppClient(NSBClient):
         server_address: str,
         server_port: int,
         backend: str = "socket",
+        topic_prefix: str = "nsb",
     ):
         """
         @brief Constructs the NSB Application Client interface.
@@ -615,15 +731,25 @@ class NSBAppClient(NSBClient):
         @param identifier The identifier for this NSB application client.
         @param server_address The address of the NSB daemon/broker.
         @param server_port The port of the NSB daemon/broker.
-        @param backend Communication backend: 'socket' or 'rabbitmq' (default: 'socket').
+        @param backend Communication backend: 'socket', 'rabbitmq', or 'kafka'.
+        @param topic_prefix Kafka topic namespace (default: 'nsb').
         """
         self._id = identifier
         self.logger = logging.getLogger(f"{self._id} (app)")
-        super().__init__(server_address, server_port, backend, client_id=identifier)
+        super().__init__(
+            server_address,
+            server_port,
+            backend,
+            client_id=identifier,
+            client_role="app",
+            topic_prefix=topic_prefix,
+        )
         self.og_indicator = nsb_pb2.nsbm.Manifest.Originator.APP_CLIENT
         self.initialize()
 
-    def send(self, dest_id: str, payload: bytes):
+    def send(
+        self, dest_id: str, payload: bytes, partition_key: str | None = None
+    ):
         """
         @brief Sends a payload to the specified destination via NSB.
         """
@@ -634,6 +760,8 @@ class NSBAppClient(NSBClient):
         nsb_msg.metadata.src_id = self._id
         nsb_msg.metadata.dest_id = dest_id
         nsb_msg.metadata.payload_size = len(payload)
+        nsb_msg.metadata.partition_key = partition_key or self._id
+        nsb_msg.metadata.message_id = str(uuid.uuid4())
 
         key = None
         if self.cfg.use_db:
@@ -695,6 +823,8 @@ class NSBAppClient(NSBClient):
                         src_id=nsb_resp.metadata.src_id,
                         dest_id=nsb_resp.metadata.dest_id,
                         payload=payload,
+                        partition_key=nsb_resp.metadata.partition_key,
+                        message_id=nsb_resp.metadata.message_id,
                     )
                 elif nsb_resp.manifest.code == nsb_pb2.nsbm.Manifest.OpCode.NO_MESSAGE:
                     self.logger.debug("RECEIVE: No message available.")
@@ -732,6 +862,8 @@ class NSBAppClient(NSBClient):
                         src_id=nsb_resp.metadata.src_id,
                         dest_id=nsb_resp.metadata.dest_id,
                         payload=payload,
+                        partition_key=nsb_resp.metadata.partition_key,
+                        message_id=nsb_resp.metadata.message_id,
                     )
         return None
 
@@ -750,6 +882,7 @@ class NSBSimClient(NSBClient):
         server_address: str,
         server_port: int,
         backend: str = "socket",
+        topic_prefix: str = "nsb",
     ):
         """
         @brief Constructs the NSB Simulator Client interface.
@@ -757,11 +890,19 @@ class NSBSimClient(NSBClient):
         @param identifier The identifier for this NSB simulator client.
         @param server_address The address of the NSB daemon/broker.
         @param server_port The port of the NSB daemon/broker.
-        @param backend Communication backend: 'socket' or 'rabbitmq' (default: 'socket').
+        @param backend Communication backend: 'socket', 'rabbitmq', or 'kafka'.
+        @param topic_prefix Kafka topic namespace (default: 'nsb').
         """
         self._id = identifier
         self.logger = logging.getLogger(f"{self._id} (sim)")
-        super().__init__(server_address, server_port, backend, client_id=identifier)
+        super().__init__(
+            server_address,
+            server_port,
+            backend,
+            client_id=identifier,
+            client_role="sim",
+            topic_prefix=topic_prefix,
+        )
         self.og_indicator = nsb_pb2.nsbm.Manifest.Originator.SIM_CLIENT
         self.initialize()
 
@@ -814,6 +955,8 @@ class NSBSimClient(NSBClient):
                         src_id=nsb_resp.metadata.src_id,
                         dest_id=nsb_resp.metadata.dest_id,
                         payload=payload,
+                        partition_key=nsb_resp.metadata.partition_key,
+                        message_id=nsb_resp.metadata.message_id,
                     )
                 elif nsb_resp.manifest.code == nsb_pb2.nsbm.Manifest.OpCode.NO_MESSAGE:
                     self.logger.debug("FETCH: No message available.")
@@ -851,10 +994,19 @@ class NSBSimClient(NSBClient):
                         src_id=nsb_resp.metadata.src_id,
                         dest_id=nsb_resp.metadata.dest_id,
                         payload=payload,
+                        partition_key=nsb_resp.metadata.partition_key,
+                        message_id=nsb_resp.metadata.message_id,
                     )
         return None
 
-    def post(self, src_id: str, dest_id: str, payload: bytes):
+    def post(
+        self,
+        src_id: str,
+        dest_id: str,
+        payload: bytes,
+        partition_key: str | None = None,
+        message_id: str | None = None,
+    ):
         """
         @brief Posts a payload that has been transmitted over the simulated network.
         """
@@ -865,6 +1017,8 @@ class NSBSimClient(NSBClient):
         nsb_msg.metadata.src_id = src_id
         nsb_msg.metadata.dest_id = dest_id
         nsb_msg.metadata.payload_size = len(payload)
+        nsb_msg.metadata.partition_key = partition_key or src_id
+        nsb_msg.metadata.message_id = message_id or str(uuid.uuid4())
 
         key = None
         if self.cfg.use_db:
