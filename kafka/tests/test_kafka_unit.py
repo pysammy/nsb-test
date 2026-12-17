@@ -69,6 +69,10 @@ class KafkaSettingsTests(unittest.TestCase):
         values = asdict(config)
         self.assertEqual(values["sys_mode"], 0)
         self.assertEqual(values["sim_mode"], 0)
+        self.assertFalse(values["use_db"])
+        self.assertEqual(values["db_address"], "localhost")
+        self.assertEqual(values["db_port"], 6379)
+        self.assertEqual(values["db_num"], 0)
 
 
 class ProtobufCompatibilityTests(unittest.TestCase):

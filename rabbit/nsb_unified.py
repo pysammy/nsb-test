@@ -463,11 +463,14 @@ class RedisConnector(DBConnector):
     @brief Connector for Redis Database.
     """
 
-    def __init__(self, client_id: str, address: str, port: int):
+    def __init__(
+        self, client_id: str, address: str, port: int, db_num: int = 0
+    ):
         super().__init__(client_id)
         self.address = address
         self.port = port
-        self.r = redis.Redis(host=self.address, port=self.port)
+        self.db_num = db_num
+        self.r = redis.Redis(host=self.address, port=self.port, db=self.db_num)
 
     def is_connected(self):
         """
@@ -486,7 +489,7 @@ class RedisConnector(DBConnector):
         try:
             self.r.set(key, value)
             return key
-        except ConnectionError as e:
+        except redis.ConnectionError as e:
             logging.error("Check that the Redis server is online.")
             raise e
 
@@ -499,7 +502,7 @@ class RedisConnector(DBConnector):
             if isinstance(value, str):
                 value = value.encode("latin1")
             return value
-        except ConnectionError as e:
+        except redis.ConnectionError as e:
             logging.error("Check that the Redis server is online.")
             raise e
 
@@ -509,16 +512,22 @@ class RedisConnector(DBConnector):
         """
         try:
             return self.r.get(key)
-        except ConnectionError as e:
+        except redis.ConnectionError as e:
             logging.error("Check that the Redis server is online.")
             raise e
+
+    def close(self):
+        """Close the Redis connection pool."""
+        self.r.close()
 
     def __del__(self):
         """
         @brief Closes the Redis connection.
         """
-        if self.is_connected():
-            self.r.close()
+        try:
+            self.close()
+        except Exception:
+            pass
 
 
 ### NSB CLIENT BASE CLASS ###
@@ -629,7 +638,10 @@ class NSBClient:
                     self.logger.info(f"{self.cfg}")
                     if self.cfg.use_db:
                         self.db = RedisConnector(
-                            client_id, self.cfg.db_address, self.cfg.db_port
+                            client_id,
+                            self.cfg.db_address,
+                            self.cfg.db_port,
+                            self.cfg.db_num,
                         )
                         if not self.db.is_connected():
                             logging.error("Ensure that the Redis server is running.")

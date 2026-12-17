@@ -20,6 +20,10 @@ for path in (REPO_ROOT, REPO_ROOT / "python"):
 
 INTEGRATION_ENABLED = os.environ.get("NSB_KAFKA_INTEGRATION") == "1"
 BROKER = os.environ.get("NSB_KAFKA_BOOTSTRAP_SERVERS", "localhost:9092")
+REDIS_ENABLED = os.environ.get("NSB_KAFKA_REDIS") == "1"
+REDIS_HOST = os.environ.get("NSB_REDIS_HOST", "localhost")
+REDIS_PORT = int(os.environ.get("NSB_REDIS_PORT", "6379"))
+REDIS_DB = int(os.environ.get("NSB_REDIS_DB", "13"))
 
 
 def _broker_is_ready(address: str) -> bool:
@@ -278,6 +282,94 @@ class KafkaLifecycleIntegrationTests(unittest.TestCase):
         self.assertIsNotNone(delivered)
         self.assertEqual(delivered.payload, b"unified-round-trip")
         self.assertEqual(delivered.message_id, pending.message_id)
+
+    @unittest.skipUnless(
+        REDIS_ENABLED,
+        "set NSB_KAFKA_REDIS=1 to run Redis payload-offloading coverage",
+    )
+    def test_redis_payload_offloading_lifecycle(self):
+        import redis
+
+        from rabbit.nsb_unified import NSBAppClient, NSBSimClient
+
+        redis_client = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=REDIS_DB)
+        self.assertTrue(redis_client.ping(), "Redis must be reachable when enabled")
+        redis_client.flushdb()
+
+        prefix = f"{self.prefix}.redis.{uuid.uuid4().hex}"
+        settings = self.kafka.KafkaSettings(
+            bootstrap_servers=BROKER,
+            topic_prefix=prefix,
+            request_timeout=10,
+            poll_interval=0.05,
+        )
+        _create_topics(settings)
+        daemon = self.daemon_module.NSBKafkaDaemon(
+            settings,
+            self.daemon_module.NSBKafkaDaemonConfig(
+                use_db=True,
+                db_address=REDIS_HOST,
+                db_port=REDIS_PORT,
+                db_num=REDIS_DB,
+            ),
+        )
+        daemon_thread = threading.Thread(target=daemon.start, daemon=True)
+        daemon_thread.start()
+        time.sleep(1)
+
+        app_id = f"redis-app-{uuid.uuid4().hex}"
+        sim_id = f"redis-sim-{uuid.uuid4().hex}"
+        payload = bytes(range(256)) * 1024
+        try:
+            with NSBAppClient(
+                app_id,
+                "localhost",
+                9092,
+                backend="kafka",
+                topic_prefix=prefix,
+            ) as app:
+                with NSBSimClient(
+                    sim_id,
+                    "localhost",
+                    9092,
+                    backend="kafka",
+                    topic_prefix=prefix,
+                ) as simulator:
+                    self.assertTrue(app.cfg.use_db)
+                    self.assertEqual(app.cfg.db_num, REDIS_DB)
+
+                    ingress_key = app.send(app_id, payload)
+                    self.assertIsNotNone(ingress_key)
+                    self.assertEqual(redis_client.get(ingress_key), payload)
+
+                    pending = simulator.fetch(timeout=10)
+                    self.assertIsNotNone(pending)
+                    self.assertEqual(pending.payload, payload)
+                    self.assertIsNone(redis_client.get(ingress_key))
+
+                    egress_key = simulator.post(
+                        pending.src_id,
+                        pending.dest_id,
+                        pending.payload,
+                        pending.partition_key,
+                        pending.message_id,
+                    )
+                    self.assertIsNotNone(egress_key)
+                    self.assertNotEqual(egress_key, ingress_key)
+                    self.assertEqual(redis_client.get(egress_key), payload)
+
+                    delivered = app.receive(timeout=10)
+                    self.assertIsNotNone(delivered)
+                    self.assertEqual(delivered.payload, payload)
+                    self.assertEqual(delivered.message_id, pending.message_id)
+                    self.assertIsNone(redis_client.get(egress_key))
+        finally:
+            daemon.stop()
+            daemon_thread.join(timeout=10)
+            redis_client.flushdb()
+            redis_client.close()
+
+        self.assertFalse(daemon_thread.is_alive())
 
     def test_malformed_record_reaches_dlq_without_stopping_consumer(self):
         from confluent_kafka import Consumer, Producer

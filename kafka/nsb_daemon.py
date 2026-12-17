@@ -36,12 +36,20 @@ logger = logging.getLogger("NSBKafkaDaemon")
 class NSBKafkaDaemonConfig:
     sys_mode: int = 0
     sim_mode: int = 0
+    use_db: bool = False
+    db_address: str = "localhost"
+    db_port: int = 6379
+    db_num: int = 0
 
     def __post_init__(self) -> None:
         if self.sys_mode not in (0, 1):
             raise ValueError("sys_mode must be 0 (PULL) or 1 (PUSH)")
         if self.sim_mode != 0:
             raise ValueError("Kafka Phase 1 supports only SYSTEM_WIDE mode (0)")
+        if self.use_db and (not self.db_address or self.db_port <= 0):
+            raise ValueError("valid Redis address and port are required")
+        if self.db_num < 0:
+            raise ValueError("Redis database number cannot be negative")
 
 
 class NSBKafkaDaemon:
@@ -124,7 +132,11 @@ class NSBKafkaDaemon:
         if operation == nsb_pb2.nsbm.Manifest.Operation.INIT:
             response.config.sys_mode = self.config.sys_mode
             response.config.sim_mode = self.config.sim_mode
-            response.config.use_db = False
+            response.config.use_db = self.config.use_db
+            if self.config.use_db:
+                response.config.db_address = self.config.db_address
+                response.config.db_port = self.config.db_port
+                response.config.db_num = self.config.db_num
         elif operation != nsb_pb2.nsbm.Manifest.Operation.PING:
             raise ValueError(f"unsupported control operation: {operation}")
         return response
@@ -206,6 +218,12 @@ def main() -> None:
     parser.add_argument("--broker-port", type=int, default=9092)
     parser.add_argument("--topic-prefix", default="nsb")
     parser.add_argument("--mode", type=int, choices=(0, 1), default=0)
+    parser.add_argument(
+        "--redis", action="store_true", help="offload payloads to Redis"
+    )
+    parser.add_argument("--redis-host", default="localhost")
+    parser.add_argument("--redis-port", type=int, default=6379)
+    parser.add_argument("--redis-db", type=int, default=0)
     args = parser.parse_args()
 
     logging.basicConfig(
@@ -219,6 +237,10 @@ def main() -> None:
     config = NSBKafkaDaemonConfig(
         sys_mode=args.mode,
         sim_mode=0,
+        use_db=args.redis,
+        db_address=args.redis_host,
+        db_port=args.redis_port,
+        db_num=args.redis_db,
     )
     daemon = NSBKafkaDaemon(settings, config)
 

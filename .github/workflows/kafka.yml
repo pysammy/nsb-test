@@ -57,25 +57,31 @@ jobs:
           PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/python
         run: python -m pytest -q kafka/tests/test_kafka_unit.py
 
-      - name: Start Kafka
-        run: docker compose -f kafka/docker-compose.yml up -d --wait
+      - name: Start Kafka and Redis
+        run: docker compose -f kafka/docker-compose.yml --profile redis up -d --wait
 
       - name: Run Kafka integration tests
         env:
           NSB_KAFKA_INTEGRATION: "1"
+          NSB_KAFKA_REDIS: "1"
           NSB_KAFKA_BOOTSTRAP_SERVERS: localhost:9092
           PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/python
         run: python -m pytest -q kafka/tests/test_kafka_integration.py
 
-      - name: Run end-to-end demo
+      - name: Run inline-payload demo
         env:
           PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/python
         run: python -m kafka.demo --payload "ci-phase-one"
 
+      - name: Run Redis-offload demo
+        env:
+          PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/python
+        run: python -m kafka.demo --redis --payload-size 262144
+
       - name: Show Kafka logs on failure
         if: failure()
-        run: docker compose -f kafka/docker-compose.yml logs --no-color
+        run: docker compose -f kafka/docker-compose.yml --profile redis logs --no-color
 
       - name: Stop Kafka
         if: always()
-        run: docker compose -f kafka/docker-compose.yml down
+        run: docker compose -f kafka/docker-compose.yml --profile redis down

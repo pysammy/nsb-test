@@ -53,6 +53,21 @@ services:
           --partitions 1 --replication-factor 1
     restart: "no"
 
+  redis:
+    image: redis:7.4-alpine
+    container_name: nsb-kafka-redis
+    profiles: ["redis"]
+    ports:
+      - "6379:6379"
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+    restart: unless-stopped
+
 volumes:
   kafka-data:
     name: nsb-kafka-data
