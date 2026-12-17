@@ -1,4 +1,4 @@
-"""Small end-to-end demonstration of the NSB Kafka backend."""
+"""Run an end-to-end message test through the NSB Kafka backend."""
 
 from __future__ import annotations
 
@@ -75,10 +75,10 @@ def run_demo(args: argparse.Namespace) -> None:
     simulator: NSBSimClient | None = None
     try:
         print("\n" + "=" * 62)
-        print("NSB Kafka Phase 1 — observable end-to-end demonstration")
+        print("NSB Kafka Phase 1 message test")
         print("=" * 62)
 
-        _stage(args, 1, "Infrastructure and payload")
+        _stage(args, 1, "Test settings")
         print(f"  Kafka broker:      {settings.bootstrap_servers}")
         print(f"  Topic namespace:   {topic_prefix}")
         print(
@@ -93,7 +93,7 @@ def run_demo(args: argparse.Namespace) -> None:
                 f"database {args.redis_db}"
             )
 
-        _stage(args, 2, "Configuration daemon and clients")
+        _stage(args, 2, "Start clients and check the daemon")
         app = NSBAppClient(
             app_id,
             args.broker_host,
@@ -121,7 +121,7 @@ def run_demo(args: argparse.Namespace) -> None:
             )
         )
 
-        _stage(args, 3, "Application publishes ingress")
+        _stage(args, 3, "Application sends a message")
         request_key = app.send(
             app_id,
             payload,
@@ -138,7 +138,7 @@ def run_demo(args: argparse.Namespace) -> None:
             print("  Kafka carries:     metadata + payload bytes")
         print(f"  Partition key:     {partition_key}")
 
-        _stage(args, 4, "Simulator consumes ingress")
+        _stage(args, 4, "Simulator receives the message")
         fetched = simulator.fetch(timeout=15)
         if fetched is None:
             raise RuntimeError("simulator did not receive the ingress message")
@@ -154,7 +154,7 @@ def run_demo(args: argparse.Namespace) -> None:
                 raise RuntimeError("Redis ingress key was not checked out")
             print("  Redis cleanup:     ingress key removed after checkout")
 
-        _stage(args, 5, "Simulator publishes egress")
+        _stage(args, 5, "Simulator sends the response")
         response_key = simulator.post(
             fetched.src_id,
             fetched.dest_id,
@@ -189,7 +189,7 @@ def run_demo(args: argparse.Namespace) -> None:
                 raise RuntimeError("Redis egress key was not checked out")
             print("  Redis cleanup:     egress key removed after checkout")
 
-        _stage(args, 6, "Verification result")
+        _stage(args, 6, "Check the received message")
         print(f"  Final bytes:       {len(received.payload):,}")
         print(f"  Final SHA-256:     {_digest(received.payload)}")
         print("  Payload match:     yes")
@@ -202,7 +202,7 @@ def run_demo(args: argparse.Namespace) -> None:
                     f"Redis database {args.redis_db} still has {remaining_keys} key(s)"
                 )
             print("  Redis keys left:   0")
-        print("\nRESULT: PASS — the complete Phase 1 round trip is visible.\n")
+        print("\nPASS: payload and metadata matched after the full round trip.\n")
     finally:
         _close_client(simulator)
         _close_client(app)
