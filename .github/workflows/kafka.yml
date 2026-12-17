@@ -1,0 +1,81 @@
+name: Kafka Backend
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "kafka/**"
+      - "proto/nsb.proto"
+      - "rabbit/nsb_unified.py"
+      - ".github/workflows/kafka.yml"
+  pull_request:
+    paths:
+      - "kafka/**"
+      - "proto/nsb.proto"
+      - "rabbit/nsb_unified.py"
+      - ".github/workflows/kafka.yml"
+  workflow_dispatch:
+
+jobs:
+  python-kafka:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: |
+            python/requirements.txt
+            kafka/requirements.txt
+
+      - uses: arduino/setup-protoc@v3
+        with:
+          version: "34.1"
+          repo-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r python/requirements.txt -r kafka/requirements.txt
+          python -m pip install pytest
+
+      - name: Generate Python protobuf bindings
+        run: |
+          mkdir -p python/proto
+          protoc \
+            --proto_path=proto \
+            --python_out=python/proto \
+            proto/nsb.proto
+
+      - name: Run broker-free unit tests
+        env:
+          PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/python
+        run: python -m pytest -q kafka/tests/test_kafka_unit.py
+
+      - name: Start Kafka
+        run: docker compose -f kafka/docker-compose.yml up -d --wait
+
+      - name: Run Kafka integration tests
+        env:
+          NSB_KAFKA_INTEGRATION: "1"
+          NSB_KAFKA_BOOTSTRAP_SERVERS: localhost:9092
+          PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/python
+        run: python -m pytest -q kafka/tests/test_kafka_integration.py
+
+      - name: Run end-to-end demo
+        env:
+          PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/python
+        run: python -m kafka.demo --payload "ci-phase-one"
+
+      - name: Show Kafka logs on failure
+        if: failure()
+        run: docker compose -f kafka/docker-compose.yml logs --no-color
+
+      - name: Stop Kafka
+        if: always()
+        run: docker compose -f kafka/docker-compose.yml down
