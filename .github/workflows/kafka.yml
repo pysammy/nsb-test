@@ -55,7 +55,9 @@ jobs:
       - name: Run broker-free unit tests
         env:
           PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/python
-        run: python -m pytest -q kafka/tests/test_kafka_unit.py
+        run: |
+          bash -n kafka/run_phase1_demo.sh
+          python -m pytest -q kafka/tests/test_kafka_unit.py
 
       - name: Start Kafka and Redis
         run: docker compose -f kafka/docker-compose.yml --profile redis up -d --wait

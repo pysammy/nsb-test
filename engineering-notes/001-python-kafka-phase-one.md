@@ -7,6 +7,8 @@
 - Added a small Kafka configuration daemon and local single-broker Compose file.
 - Added optional Redis payload offloading using the existing NSB Redis connector.
 - Added focused unit, integration, CI, and demo coverage.
+- Added one self-contained meeting launcher that performs setup checks, runs
+  both storage modes, executes the tests, and prints a comparison summary.
 
 ## Design choices
 

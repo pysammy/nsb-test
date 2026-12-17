@@ -106,6 +106,8 @@ def _producer_config(settings: KafkaSettings) -> dict[str, Any]:
     return {
         "bootstrap.servers": settings.bootstrap_servers,
         "client.id": "nsb-python",
+        # Keep normal output presentation-friendly while retaining errors.
+        "log_level": 3,
         "enable.idempotence": True,
         "acks": "all",
         "message.timeout.ms": max(1, int(settings.request_timeout * 1000)),
@@ -116,6 +118,7 @@ def _consumer_config(settings: KafkaSettings, group_id: str) -> dict[str, Any]:
     return {
         "bootstrap.servers": settings.bootstrap_servers,
         "group.id": group_id,
+        "log_level": 3,
         "enable.auto.commit": False,
         "enable.auto.offset.store": False,
         "auto.offset.reset": "earliest",

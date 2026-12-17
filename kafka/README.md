@@ -56,6 +56,21 @@ for development and CI.
 
 ## Run the demo
 
+For the complete meeting demonstration, run one command from the repository
+root. It performs the preflight checks, starts Kafka and Redis, demonstrates
+both payload modes, runs the tests, prints a result summary, and stops the
+containers:
+
+```bash
+./kafka/run_phase1_demo.sh
+```
+
+The launcher uses `.venv/bin/python` directly and configures `PYTHONPATH`, so
+shell activation is not required. It saves the displayed output to
+`$TMPDIR/nsb-phase1-demo-results.txt`.
+
+The individual demo commands remain available for development:
+
 ```bash
 python -m kafka.demo --payload "meeting-demo"
 python -m kafka.demo --redis --payload-size 262144

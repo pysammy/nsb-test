@@ -10,6 +10,48 @@ payload paths:
 The live section takes about three minutes. Complete the installation and test
 sections before the meeting.
 
+## Recommended meeting command
+
+From the repository root, run only:
+
+```bash
+./kafka/run_phase1_demo.sh
+```
+
+The launcher handles the complete sequence:
+
+1. Finds the repository even though its path contains spaces.
+2. Uses `.venv/bin/python` directly, so activation is unnecessary.
+3. Adds the repository and generated `python/` directory to `PYTHONPATH`.
+4. Generates `proto.nsb_pb2` if the local binding is missing.
+5. Starts and health-checks Kafka and Redis.
+6. Selects an empty Redis database without deleting existing keys.
+7. Prints the old and new architectures.
+8. Runs the inline Kafka and Redis-offload demonstrations.
+9. Shows the Kafka ingress offsets and Redis cleanup result.
+10. Runs all 7 unit and 7 live integration tests.
+11. Prints a presentation-ready PASS summary.
+12. Stops the demo containers automatically.
+
+The terminal output is also saved to:
+
+```text
+$TMPDIR/nsb-phase1-demo-results.txt
+```
+
+The remaining sections explain each result and provide manual inspection steps
+if a deeper demonstration is requested.
+
+## Why the original command failed
+
+The first error, `zsh: command not found: python`, happened before the virtual
+environment was active. The second error, `No module named 'proto.nsb_pb2'`,
+happened because activation does not automatically add the repository's
+generated `python/` directory to Python's import search path.
+
+The single launcher avoids both problems by calling the virtual environment's
+Python executable by absolute path and setting `PYTHONPATH` internally.
+
 ## What the audience should understand
 
 By the end of the demo, the audience should be able to see that:

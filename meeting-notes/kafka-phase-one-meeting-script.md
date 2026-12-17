@@ -1,54 +1,120 @@
 # Kafka Phase 1 Meeting Script
 
-## Three-minute update and demo
+## Before speaking
 
-### Opening — about 30 seconds
+Open one terminal at the repository root and increase the font size. Run:
 
-“I completed the first Python Kafka integration for NSB. I kept the existing
-socket and RabbitMQ paths intact, so Kafka is an optional backend selected by
-the client.
+```bash
+./kafka/run_phase1_demo.sh
+```
 
-The Phase 1 path is application to Kafka, Kafka to the system-wide simulator,
-and then back through Kafka to the destination application. I also included an
-optional Redis mode for payload offloading.”
+No virtual-environment activation or manual export is needed. The command runs
+for roughly one minute and stops its containers when finished. Speak while the
+sections appear, then use the final PASS summary as the conclusion.
 
-### Direct Kafka demonstration — about 45 seconds
+## Detailed four-minute conversation script
 
-“This first run keeps the payload directly in Kafka. I am using a generated
-256-kilobyte payload so the byte count and checksum are easy to verify.
+### Opening while the launcher starts — about 25 seconds
 
-The clients complete INIT and PING through the Kafka configuration daemon. The
-application publishes the ingress record, and Kafka carries both the metadata
-and the payload.
+“I completed Phase 1 of the Python Kafka integration for NSB. I kept the socket
+and RabbitMQ backends available, so this is an additional transport option and
+not a replacement forced onto existing users.
 
-The simulator receives it with the partition key and message ID. It posts the
-result back to the application's egress topic. At the end, the payload size,
-checksum, partition key, and message ID all match.”
+I put the complete demonstration behind one command. It validates the local
+environment, starts Kafka and Redis, runs both payload modes, executes the
+automated tests, and cleans up afterward.”
 
-### Redis demonstration — about 60 seconds
+### When the architecture comparison appears — about 45 seconds
 
-“The second run enables Redis offloading. The client API and routing stay the
-same, but the payload bytes now go into Redis. Kafka carries the smaller
-Protobuf envelope with the Redis key and routing metadata.
+“This first section shows the architectural difference.
 
-At this pause, Redis contains one key holding the 256-kilobyte ingress payload,
-and Kafka has the ingress record. When the simulator fetches the message, it
-retrieves the payload and the ingress key is removed.
+In the original socket path, the NSB daemon handles configuration and also sits
+in the data path as the message router. An application sends data to the daemon,
+the daemon routes it to the simulator, and the return path passes through the
+daemon again.
 
-The simulator then creates a new Redis key for the return path. The application
-receives the response, checks out that payload, and removes the second key. The
-final checksum matches the original, and Redis finishes with zero keys.”
+RabbitMQ already changed that model. Its daemon provides configuration during
+initialization, while the broker routes the actual data through queues.
 
-### Verification and next step — about 30 seconds
+The Kafka integration follows that broker-based separation. The Kafka daemon
+handles the control plane—INIT, PING, and configuration. The Kafka broker
+handles the data plane through an ingress topic and destination-specific egress
+topics.”
 
-“I covered the configuration flow, ordering by partition key, the unified
-client round trip, malformed-message DLQ handling, Kafka restart redelivery,
-and the Redis payload lifecycle. The same direct and Redis demos also run in
-CI.
+### Explain payload before the first demo — about 30 seconds
 
-After Phase 1 is reviewed, the next focused step is C++ Kafka client parity and
-a Python-to-C++ interoperability test. I am leaving per-node simulator routing
-and production cluster hardening for later phases.”
+“A payload is the actual application data NSB is transporting. It could be a
+simulated network packet, an event, a serialized object, or a block of file
+data. It is separate from routing metadata such as the source, destination,
+partition key, and message ID.
+
+For this demo I generate exactly 256 kilobytes of deterministic binary data. I
+show its size and SHA-256 checksum before and after delivery, so the result
+proves byte-for-byte equality instead of only printing a success message.”
+
+### When preflight checks pass — about 20 seconds
+
+“The launcher is using the repository's Python 3.12 environment, the matching
+Protobuf 7.34.1 runtime, and the generated NSB message binding. It then checks
+that both Kafka and Redis are healthy.
+
+This also removes the import issue I hit earlier because the launcher sets the
+generated Python module path internally.”
+
+### During Demo A, direct Kafka payload — about 45 seconds
+
+“This first round trip stores the payload directly in the Kafka record.
+
+The application and simulator both complete INIT and PING through the Kafka
+daemon. That proves the daemon is reachable over the Kafka control topics and
+returns usable client configuration.
+
+The application then publishes the 256-kilobyte message to the ingress topic.
+The system-wide simulator consumes it and publishes it to the application's
+egress topic. The application receives the result.
+
+The payload size and checksum match, and the partition key and message ID remain
+unchanged through the full application-to-simulator-to-application path.”
+
+### During Demo B, Redis payload offloading — about 50 seconds
+
+“The second round trip keeps the same client API and Kafka routing, but enables
+Redis payload offloading.
+
+The payload bytes are stored in Redis. Kafka carries the Protobuf routing
+envelope and the Redis key instead of carrying the 256-kilobyte body directly.
+The simulator uses that key to retrieve the ingress payload, then creates a new
+Redis key for the response path.
+
+The application retrieves the returned payload. The two successful-path keys
+are removed, Redis finishes empty, and the final checksum still matches the
+original checksum. The Kafka offset output also shows that an ingress record was
+actually written to a broker partition.”
+
+### When the automated tests run — about 35 seconds
+
+“The terminal now runs seven broker-free unit tests and seven live integration
+tests.
+
+The unit tests cover configuration defaults, topic naming, backend roles, and
+Protobuf compatibility. The live tests cover daemon INIT and PING, ordering by
+partition key, the raw Kafka transport, the public NSB client API, malformed
+messages going to the dead-letter topic, redelivery after a consumer restart,
+and the Redis-backed 256-kilobyte lifecycle.”
+
+### Final summary — about 30 seconds
+
+“The final table separates what has actually been proven.
+
+The control plane passed because the Kafka daemon answered INIT and PING for
+both client roles. The data plane passed because both payload modes completed a
+full round trip. Message integrity passed because the size and checksum matched.
+Routing metadata passed because the partition key and message ID were preserved.
+
+The next focused phase is C++ Kafka client parity and a Python-to-C++
+interoperability test. Per-node simulator routing, production Kafka security,
+multi-broker replication, and crash-safe Redis acknowledgement remain later
+work.”
 
 ## Short version if time is limited
 
@@ -64,7 +130,82 @@ payload checksum.
 The flow has unit, live integration, demo, and CI coverage. The next step is C++
 Kafka parity and cross-language testing.”
 
+## What the demo proves—and what it does not
+
+### Proven in Phase 1
+
+- Python clients can select `backend="kafka"` through the unified API.
+- The Kafka daemon answers INIT and PING over Kafka control topics.
+- The daemon gives both client roles consistent system and Redis settings.
+- An application can publish an ingress record.
+- A system-wide simulator can consume the ingress record.
+- The simulator can publish to the application's egress topic.
+- The application can receive the result.
+- Same-key records preserve their per-partition order.
+- Message IDs survive the round trip and can identify redelivery.
+- Malformed Protobuf records move to the DLQ.
+- Uncommitted Kafka records can be delivered after consumer restart.
+- Redis can hold the payload while Kafka carries its reference.
+
+### Not claimed in Phase 1
+
+- The existing C++ daemon or C++ clients can use Kafka yet.
+- Redis payload checkout is crash-safe under every failure window.
+- A single local Kafka broker represents a production cluster.
+- The demo is a throughput or latency benchmark.
+- Per-node simulator ownership is implemented.
+
 ## Likely follow-up questions
+
+### What exactly is the payload in this demo?
+
+“The payload is the 256-kilobyte binary body created by the application client.
+It represents the application data NSB is transporting. The source,
+destination, partition key, message ID, and payload size are metadata around
+that body.”
+
+### Why use generated bytes instead of a short text message?
+
+“A short string proves the route but does not make payload offloading very
+visible. A 256-kilobyte deterministic payload is large enough to demonstrate
+the storage choice, and its checksum gives a compact byte-for-byte integrity
+check.”
+
+### How does this prove that the Kafka daemon is working?
+
+“The demo runs the real `NSBKafkaDaemon` implementation in a background thread,
+not a mock. Both clients send INIT and PING requests through Kafka control
+topics. The daemon consumes those requests and publishes client-specific
+responses. The clients cannot finish initialization or reach the data demo if
+those responses are missing or invalid.”
+
+### Is the daemon routing the Kafka data messages?
+
+“No, and that is intentional. In Kafka Phase 1, the daemon is the control-plane
+configuration service. Kafka is the data-plane router. The application
+publishes to ingress, the simulator consumes ingress, and the simulator
+publishes to the application's egress topic.”
+
+### Why run the daemon inside the demo process?
+
+“It keeps the meeting demonstration self-contained and removes a second manual
+service command. It is still the same daemon class and Kafka topic protocol used
+by the standalone `python -m kafka.nsb_daemon` entry point.”
+
+### How is this compared with the older socket model?
+
+“The functional lifecycle is the comparison point: initialize, send, fetch,
+post, and receive. In socket mode, the daemon handles both configuration and
+message routing. In Kafka mode, the daemon handles configuration while the
+broker handles message routing and storage. The demo proves functional parity
+for the Python system-wide flow; it does not claim a performance comparison.”
+
+### How is Kafka different from the existing RabbitMQ model?
+
+“Both are broker-based and keep their daemons focused on configuration. Kafka
+adds a partitioned append-only record model, consumer groups, manual offset
+commits, replay-oriented redelivery, and the dead-letter flow implemented in
+this phase. RabbitMQ uses exchanges and queues with its own delivery model.”
 
 ### Why add Kafka when socket and RabbitMQ already exist?
 
@@ -124,6 +265,18 @@ production hardening later.”
 configuration, and Protobuf compatibility. The live tests cover INIT and PING,
 per-key ordering, raw ingress-to-egress transport, the public client API, DLQ
 routing, restart redelivery, and a 256-kilobyte Redis-backed round trip.”
+
+### What does the Kafka offset output show?
+
+“It shows the end offset for each ingress partition. The partition with an
+offset of one accepted one record during the Redis demonstration. That is
+broker-level evidence in addition to the client success output.”
+
+### Is the final PASS line enough by itself?
+
+“The final line is only a summary. The evidence is printed above it: daemon INIT
+and PING, broker health, Redis health, payload sizes, checksums, message IDs,
+partition keys, broker offsets, Redis cleanup, and both test-suite results.”
 
 ### Does Redis mode preserve Kafka's at-least-once guarantee?
 
